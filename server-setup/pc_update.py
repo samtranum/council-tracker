@@ -57,21 +57,81 @@ def sha(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def server_index_hash():
+    out = run(["ssh"] + SSH_OPTS + [SERVER, f"sha256sum {REMOTE}/index.json"], "read the server's index")
+    return out.split()[0] if out.strip() else ""
+
+
+def upload_results(log, data_dir, local_index):
+    """Send this laptop's new text files, then its index, to the server."""
+    folders = sorted(d for d in os.listdir(data_dir)
+                     if d.startswith("meeting_") and os.listdir(os.path.join(data_dir, d))) \
+        if os.path.isdir(data_dir) else []
+    if folders:
+        log(f"Uploading text files for {len(folders)} meeting(s)")
+        for i in range(0, len(folders), 40):
+            batch = [os.path.join(data_dir, d) for d in folders[i:i + 40]]
+            run(["scp", "-r"] + SSH_OPTS + batch + [f"{SERVER}:{REMOTE}/data/"], "upload text files")
+    log("Uploading the updated index")
+    run(["scp"] + SSH_OPTS + [local_index, f"{SERVER}:{REMOTE}/.index-upload.json"], "upload index")
+    run(["ssh"] + SSH_OPTS + [SERVER,
+         f"cp -p {REMOTE}/index.json {REMOTE}/index.json.previous && "
+         f"python3 -c \"import json; json.load(open('{REMOTE}/.index-upload.json'))\" && "
+         f"chmod 644 {REMOTE}/.index-upload.json && mv {REMOTE}/.index-upload.json {REMOTE}/index.json"],
+        "swap in the new index")
+    write(UPLOADED_FILE, sha(local_index))
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+UPLOADED_FILE = os.path.join(WORK, "last_uploaded.sha")   # hash of the index last sent up
+BASE_FILE = os.path.join(WORK, "base.sha")                # hash of the server index this run started from
+
+
 def update():
     sys.path.insert(0, HERE)
     import council_crawler as cc
 
     data_dir = os.path.join(WORK, "data")
-    shutil.rmtree(data_dir, ignore_errors=True)       # only this run's new files go up
-    os.makedirs(data_dir, exist_ok=True)
     local_index = os.path.join(WORK, "index.json")
 
+    # 1. If an earlier run's results never reached the server, send them first
+    #    instead of throwing them away.
+    if os.path.exists(local_index) and sha(local_index) != read(UPLOADED_FILE):
+        base = read(BASE_FILE)
+        current = server_index_hash()
+        if current == sha(local_index):
+            write(UPLOADED_FILE, current)            # it did arrive after all
+        elif base and current != base:
+            cc.log("The server's index changed since the last run - not re-sending old results.")
+        else:
+            cc.log("The last run's results were not uploaded yet - uploading them now")
+            upload_results(cc.log, data_dir, local_index)
+            cc.log("Earlier results uploaded.")
+
+    # 2. Normal run, starting from the server's current index.
+    shutil.rmtree(data_dir, ignore_errors=True)       # only this run's new files go up
+    os.makedirs(data_dir, exist_ok=True)
     cc.log(f"Downloading the index from {SERVER}")
     run(["scp"] + SSH_OPTS + [f"{SERVER}:{REMOTE}/index.json", local_index], "download index.json")
     before = sha(local_index)
+    write(BASE_FILE, before)
+    write(UPLOADED_FILE, before)                      # matches the server: nothing pending yet
 
     # At most 150 meetings per run, newest first, so each run finishes and uploads
     # even if the laptop is closed soon after; older meetings follow in later runs.
+    # (If a run is interrupted, step 1 of the next run uploads what it had done.)
     council = dict(cc.COUNCILS["dcc"], index=local_index, data_dir=data_dir,
                    record_data_dir=f"{REMOTE}/data", max_meetings=150)
     if not cc.crawl_council("dcc", council, full_history="--full" in sys.argv):
@@ -80,21 +140,7 @@ def update():
     if sha(local_index) == before:
         cc.log("Nothing changed - nothing to upload.")
         return
-
-    folders = sorted(d for d in os.listdir(data_dir)
-                     if d.startswith("meeting_") and os.listdir(os.path.join(data_dir, d)))
-    if folders:
-        cc.log(f"Uploading text files for {len(folders)} meeting(s)")
-        for i in range(0, len(folders), 40):
-            batch = [os.path.join(data_dir, d) for d in folders[i:i + 40]]
-            run(["scp", "-r"] + SSH_OPTS + batch + [f"{SERVER}:{REMOTE}/data/"], "upload text files")
-    cc.log("Uploading the updated index")
-    run(["scp"] + SSH_OPTS + [local_index, f"{SERVER}:{REMOTE}/.index-upload.json"], "upload index")
-    run(["ssh"] + SSH_OPTS + [SERVER,
-         f"cp -p {REMOTE}/index.json {REMOTE}/index.json.previous && "
-         f"python3 -c \"import json; json.load(open('{REMOTE}/.index-upload.json'))\" && "
-         f"chmod 644 {REMOTE}/.index-upload.json && mv {REMOTE}/.index-upload.json {REMOTE}/index.json"],
-        "swap in the new index")
+    upload_results(cc.log, data_dir, local_index)
     cc.log(f"Server updated: {council.get('new_documents', 0)} new documents.")
 
 
