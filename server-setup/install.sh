@@ -29,7 +29,20 @@ die()  { printf '\033[1;31mERROR: %s\033[0m\n' "$*"; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "Please run as root (e.g. 'sudo bash install.sh')."
 command -v apt-get >/dev/null || die "This script expects Ubuntu or Debian."
-[ -d "$BASE_DIR" ] || die "$BASE_DIR not found - is this the right server?"
+if [ ! -d "$BASE_DIR" ]; then
+  # Use the folder of whatever is running on port 5000 (e.g. /opt/dcc-search), or a known name.
+  P5000="$(ss -Htlnp 'sport = :5000' 2>/dev/null | grep -oP 'pid=\K[0-9]+' | head -1 || true)"
+  if [ -n "$P5000" ] && ls "$(readlink -f /proc/$P5000/cwd)"/index*.json >/dev/null 2>&1; then
+    BASE_DIR="$(readlink -f /proc/$P5000/cwd)"
+  elif [ -d /opt/dcc-search ]; then
+    BASE_DIR=/opt/dcc-search
+  else
+    die "Couldn't find the search app's folder - is this the right server?"
+  fi
+fi
+echo "Using the search app in $BASE_DIR"
+MCP_DIR="$BASE_DIR/mcp"
+TOKEN_FILE="$BASE_DIR/mcp_token"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # -----------------------------------------------------------------------------

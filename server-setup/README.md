@@ -66,7 +66,7 @@ Try asking: *"Search the council documents for O'Devaney Gardens since 2023 and 
 Anyone who has the connector URL can search the documents. Don't share it. If it leaks, run these on the server to make a new one:
 
 ```
-rm /opt/council-search/mcp_token
+rm /opt/dcc-search/mcp_token
 ```
 
 ```
