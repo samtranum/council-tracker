@@ -22,7 +22,10 @@ when it timed out, records council and committee on every document.
 """
 
 import argparse
-import fcntl
+try:
+    import fcntl  # not available on Windows
+except ImportError:
+    fcntl = None
 import json
 import os
 import re
@@ -126,10 +129,11 @@ def save_index(path, data):
         json.dump(data, f, indent=1, ensure_ascii=False)
     if st:
         os.chmod(tmp, st.st_mode & 0o777)
-        try:
-            os.chown(tmp, st.st_uid, st.st_gid)
-        except PermissionError:
-            pass
+        if hasattr(os, "chown"):
+            try:
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except PermissionError:
+                pass
     else:
         os.chmod(tmp, 0o644)
     os.replace(tmp, path)
@@ -206,16 +210,23 @@ def extract_text(path):
         return ""
 
 
-def fetch_pdf(pdf, meeting, council, data_dir):
-    """Download one PDF and return a new index record, or None."""
+def fetch_pdf(pdf, meeting, council, data_dir, taken):
+    """Download one PDF and return a new index record, or None.
+
+    The text is written under data_dir; the index records it under
+    council["record_data_dir"] (the server's folder when crawling from a PC).
+    `taken` holds 'meeting_id/filename' already used, so nothing is overwritten.
+    """
     safe = re.sub(r"[^\w\-_.]", "_", pdf["title"])[:80] or "document"
     folder = os.path.join(data_dir, f"meeting_{meeting['id']}")
     os.makedirs(folder, exist_ok=True)
-    txt_path = os.path.join(folder, safe + ".txt")
-    n = 2
-    while os.path.exists(txt_path):          # never overwrite a different document's text
-        txt_path = os.path.join(folder, f"{safe}_{n}.txt")
+    fname, n = safe + ".txt", 2
+    while f"{meeting['id']}/{fname}" in taken or os.path.exists(os.path.join(folder, fname)):
+        fname = f"{safe}_{n}.txt"
         n += 1
+    local_path = os.path.join(folder, fname)
+    record_dir = council.get("record_data_dir") or data_dir
+    txt_path = f"{record_dir.rstrip('/')}/meeting_{meeting['id']}/{fname}"
     try:
         r = session.get(pdf["url"], timeout=120, stream=True)
         if r.status_code != 200:
@@ -241,8 +252,9 @@ def fetch_pdf(pdf, meeting, council, data_dir):
     if not text.strip():
         log(f"  no text (probably a scanned image): {pdf['title'][:60]}")
         return None
-    with open(txt_path, "w", encoding="utf-8") as f:
+    with open(local_path, "w", encoding="utf-8") as f:
         f.write(text)
+    taken.add(f"{meeting['id']}/{fname}")
     return {
         "url": pdf["url"],
         "title": pdf["title"],
@@ -327,6 +339,7 @@ def crawl_council(slug, council, full_history, check_only=False):
     log(f"{len(todo)} meetings to check")
 
     known_urls = {d.get("url") for d in docs}
+    taken = {f"{d.get('meeting_id')}/" + (d.get("txt_path") or "").replace("\\", "/").split("/")[-1] for d in docs}
     new_docs = failures = 0
     for m in todo:
         if failures >= MAX_CONSECUTIVE_FAILURES:
@@ -342,7 +355,7 @@ def crawl_council(slug, council, full_history, check_only=False):
         if fresh:
             log(f"{m['title']} | {m['committee_name']}: {len(fresh)} new PDF(s)")
         for p in fresh:
-            rec = fetch_pdf(p, m, council, council["data_dir"])
+            rec = fetch_pdf(p, m, council, council["data_dir"], taken)
             known_urls.add(p["url"])
             if rec:
                 docs.append(rec)
@@ -353,6 +366,7 @@ def crawl_council(slug, council, full_history, check_only=False):
         save_index(index_path, data)
 
     log(f"Done: {new_docs} new documents; index now has {len(docs)}")
+    council["new_documents"] = new_docs
     return True
 
 
@@ -363,12 +377,13 @@ def main():
     ap.add_argument("--council", choices=sorted(COUNCILS), help="only this council")
     args = ap.parse_args()
 
-    lock = open(os.path.join(BASE_DIR, ".crawler.lock"), "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        log("Another crawl is already running - exiting.")
-        return 0
+    if fcntl:
+        lock = open(os.path.join(BASE_DIR, ".crawler.lock"), "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("Another crawl is already running - exiting.")
+            return 0
 
     ok = True
     for slug, council in COUNCILS.items():
