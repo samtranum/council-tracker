@@ -70,8 +70,10 @@ def update():
     run(["scp"] + SSH_OPTS + [f"{SERVER}:{REMOTE}/index.json", local_index], "download index.json")
     before = sha(local_index)
 
+    # At most 150 meetings per run, newest first, so each run finishes and uploads
+    # even if the laptop is closed soon after; older meetings follow in later runs.
     council = dict(cc.COUNCILS["dcc"], index=local_index, data_dir=data_dir,
-                   record_data_dir=f"{REMOTE}/data")
+                   record_data_dir=f"{REMOTE}/data", max_meetings=150)
     if not cc.crawl_council("dcc", council, full_history="--full" in sys.argv):
         raise SystemExit("Crawl did not complete (see above).")
 
@@ -79,7 +81,8 @@ def update():
         cc.log("Nothing changed - nothing to upload.")
         return
 
-    folders = sorted(d for d in os.listdir(data_dir) if d.startswith("meeting_"))
+    folders = sorted(d for d in os.listdir(data_dir)
+                     if d.startswith("meeting_") and os.listdir(os.path.join(data_dir, d)))
     if folders:
         cc.log(f"Uploading text files for {len(folders)} meeting(s)")
         for i in range(0, len(folders), 40):

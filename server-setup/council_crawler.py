@@ -61,6 +61,7 @@ COUNCILS = {
 PAGE_PAUSE = float(os.environ.get("CRAWL_PAGE_PAUSE", "4"))
 PDF_PAUSE = float(os.environ.get("CRAWL_PDF_PAUSE", "5"))
 MAX_CONSECUTIVE_FAILURES = 15
+MAX_REFUSED_DOWNLOADS = 6
 RECHECK_DAYS = 90
 MAX_PDF_BYTES = 80 * 1024 * 1024
 
@@ -94,6 +95,24 @@ def get(url, timeout=45):
             log(f"  {type(e).__name__} for {url}")
         time.sleep(10 * (attempt + 1))
     return None
+
+
+def clean(text):
+    """Tidy whitespace, including non-breaking spaces."""
+    return " ".join((text or "").split())
+
+
+def soup_of(r):
+    """Parse HTML with the right character set (avoids '2026Â 3.00 pm')."""
+    if "charset" in r.headers.get("content-type", "").lower():
+        return BeautifulSoup(r.text, "html.parser")
+    return BeautifulSoup(r.content, "html.parser")   # let BeautifulSoup detect it
+
+
+class DownloadFailed(Exception):
+    def __init__(self, status):
+        super().__init__(f"HTTP {status}")
+        self.refused = status in (401, 403)
 
 
 def meeting_date(title):
@@ -146,13 +165,13 @@ def discover_committees(base):
     r = get(f"{base}/ieDocHome.aspx?bcr=1")
     if not r:
         return []
-    soup = BeautifulSoup(r.text, "html.parser")
+    soup = soup_of(r)
     committees, seen = [], set()
     for a in soup.find_all("a", href=True):
         href = a["href"]
         m = re.search(r"CId=(\d+)", href)
         if m and "MId=" not in href and m.group(1) not in seen:
-            name = a.get_text(" ", strip=True)
+            name = clean(a.get_text(" "))
             if name:
                 seen.add(m.group(1))
                 committees.append({"id": m.group(1), "name": name})
@@ -167,12 +186,12 @@ def list_meetings(base, committee, full_history):
         r = get(url)
         if not r:
             break
-        soup = BeautifulSoup(r.text, "html.parser")
+        soup = soup_of(r)
         for a in soup.find_all("a", href=True):
             m = re.search(r"MId=(\d+)", a["href"])
             if m and m.group(1) not in seen:
                 seen.add(m.group(1))
-                meetings.append({"id": m.group(1), "title": a.get_text(" ", strip=True),
+                meetings.append({"id": m.group(1), "title": clean(a.get_text(" ")),
                                  "committee_id": committee["id"], "committee_name": committee["name"]})
         url = None
         if full_history:
@@ -185,10 +204,12 @@ def list_meetings(base, committee, full_history):
 
 
 def list_pdfs(base, meeting):
-    r = get(f"{base}/ieListDocuments.aspx?CId={meeting['committee_id']}&MId={meeting['id']}")
+    page = f"{base}/ieListDocuments.aspx?CId={meeting['committee_id']}&MId={meeting['id']}"
+    r = get(page)
     if r is None:
         return None
-    soup = BeautifulSoup(r.text, "html.parser")
+    meeting["page_url"] = page   # PDFs are requested "from" this page, as a browser does
+    soup = soup_of(r)
     pdfs, seen = [], set()
     for a in soup.find_all("a", href=True):
         href = a["href"]
@@ -196,7 +217,7 @@ def list_pdfs(base, meeting):
             full = urljoin(base + "/", href)
             if full not in seen:
                 seen.add(full)
-                pdfs.append({"url": full, "title": a.get_text(" ", strip=True) or os.path.basename(href)})
+                pdfs.append({"url": full, "title": clean(a.get_text(" ")) or os.path.basename(href)})
     return pdfs
 
 
@@ -228,10 +249,11 @@ def fetch_pdf(pdf, meeting, council, data_dir, taken):
     record_dir = council.get("record_data_dir") or data_dir
     txt_path = f"{record_dir.rstrip('/')}/meeting_{meeting['id']}/{fname}"
     try:
-        r = session.get(pdf["url"], timeout=120, stream=True)
+        r = session.get(pdf["url"], timeout=120, stream=True,
+                        headers={"Referer": meeting.get("page_url", pdf["url"])})
         if r.status_code != 200:
             log(f"  PDF HTTP {r.status_code}: {pdf['title'][:60]}")
-            return None
+            raise DownloadFailed(r.status_code)
         with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
             size = 0
             for chunk in r.iter_content(65536):
@@ -248,7 +270,7 @@ def fetch_pdf(pdf, meeting, council, data_dir, taken):
         os.remove(tmp_path)
     except requests.RequestException as e:
         log(f"  PDF download failed ({type(e).__name__}): {pdf['title'][:60]}")
-        return None
+        raise DownloadFailed(0)
     if not text.strip():
         log(f"  no text (probably a scanned image): {pdf['title'][:60]}")
         return None
@@ -340,10 +362,17 @@ def crawl_council(slug, council, full_history, check_only=False):
 
     known_urls = {d.get("url") for d in docs}
     taken = {f"{d.get('meeting_id')}/" + (d.get("txt_path") or "").replace("\\", "/").split("/")[-1] for d in docs}
-    new_docs = failures = 0
+    max_meetings = int(council.get("max_meetings") or os.environ.get("CRAWL_MAX_MEETINGS") or 0)
+    if max_meetings and len(todo) > max_meetings:
+        log(f"Checking the newest {max_meetings} this run; the rest follow in later runs")
+        todo = todo[:max_meetings]
+    new_docs = failures = refused = 0
+    stop = False
     for m in todo:
         if failures >= MAX_CONSECUTIVE_FAILURES:
             log(f"Stopping: {failures} failures in a row - the site may be down. Will retry next run.")
+            break
+        if stop:
             break
         pdfs = list_pdfs(base, m)
         time.sleep(PAGE_PAUSE)
@@ -354,13 +383,29 @@ def crawl_council(slug, council, full_history, check_only=False):
         fresh = [p for p in pdfs if p["url"] not in known_urls]
         if fresh:
             log(f"{m['title']} | {m['committee_name']}: {len(fresh)} new PDF(s)")
+        complete = True
         for p in fresh:
-            rec = fetch_pdf(p, m, council, council["data_dir"], taken)
+            try:
+                rec = fetch_pdf(p, m, council, council["data_dir"], taken)
+            except DownloadFailed as e:
+                complete = False                # retry this meeting next run
+                refused = refused + 1 if e.refused else refused
+                if refused >= MAX_REFUSED_DOWNLOADS:
+                    log(f"Stopping: {refused} downloads refused in a row - the council site is "
+                        f"blocking downloads. Nothing more will be requested this run.")
+                    stop = True
+                    break
+                time.sleep(PDF_PAUSE)
+                continue
+            refused = 0
             known_urls.add(p["url"])
             if rec:
                 docs.append(rec)
                 new_docs += 1
             time.sleep(PDF_PAUSE)
+        if not complete:
+            save_index(index_path, data)
+            continue
         crawled.add(m["id"])
         data["crawled_meetings"] = sorted(crawled, key=lambda x: int(x) if x.isdigit() else 0)
         save_index(index_path, data)
