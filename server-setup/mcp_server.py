@@ -89,6 +89,20 @@ def meeting_page_url(doc_url, meeting_id):
     return None
 
 
+# Some index files have no (or the wrong) council name, so go by the website first.
+COUNCIL_BY_HOST = {
+    "councilmeetings.dublincity.ie": "Dublin City Council",
+    "fingal.moderngov.co.uk": "Fingal County Council",
+}
+
+
+def council_from_url(url):
+    try:
+        return COUNCIL_BY_HOST.get(urlsplit(url).netloc.lower(), "")
+    except Exception:
+        return ""
+
+
 def _index_key():
     files = sorted(glob.glob(INDEX_GLOB))
     return tuple((f, os.path.getmtime(f)) for f in files)
@@ -108,12 +122,12 @@ def load_documents():
                 print(f"Could not read {index_file}: {e}", flush=True)
                 continue
             for d in data.get("documents", []):
-                council = d.get("council", "") or ""
                 url = d.get("url", "") or ""
+                council = council_from_url(url) or d.get("council", "") or ""
                 title = d.get("title", "") or ""
                 meeting_title = d.get("meeting_title", "") or ""
                 docs.append({
-                    "id": make_doc_id(council, url, title),
+                    "id": make_doc_id(d.get("council", "") or "", url, title),  # unchanged IDs
                     "title": title,
                     "council": council,
                     "meeting_title": meeting_title,
