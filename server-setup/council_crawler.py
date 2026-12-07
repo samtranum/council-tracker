@@ -38,6 +38,9 @@ from urllib.parse import urljoin, urlsplit
 import requests
 from bs4 import BeautifulSoup
 
+import logging
+logging.getLogger("pypdf").setLevel(logging.ERROR)  # hide harmless 'Multiple definitions...' warnings
+
 BASE_DIR = os.environ.get("COUNCIL_BASE_DIR", "/opt/dcc-search")
 
 # Councils to crawl. "enabled": False skips it unless named with --council.
