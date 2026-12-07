@@ -27,10 +27,17 @@ from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
-SERVER = os.environ.get("COUNCIL_SERVER", "root@178.105.145.32")
-SSH_KEY = os.environ.get("COUNCIL_SSH_KEY", os.path.join(HOME, ".ssh", "council_key"))
-REMOTE = os.environ.get("COUNCIL_REMOTE", "/opt/dcc-search").rstrip("/")
 WORK = os.environ.get("COUNCIL_WORK", os.path.join(HOME, "council-crawl"))
+# settings.json (written by setup_pc.ps1) holds the SSH key that works.
+try:
+    import json as _json
+    with open(os.path.join(WORK, "settings.json"), encoding="utf-8-sig") as _f:
+        SETTINGS = _json.load(_f)
+except (OSError, ValueError):
+    SETTINGS = {}
+SERVER = os.environ.get("COUNCIL_SERVER", SETTINGS.get("server", "root@178.105.145.32"))
+SSH_KEY = os.environ.get("COUNCIL_SSH_KEY", SETTINGS.get("ssh_key", os.path.join(HOME, ".ssh", "council_key")))
+REMOTE = os.environ.get("COUNCIL_REMOTE", SETTINGS.get("remote", "/opt/dcc-search")).rstrip("/")
 LOG = os.path.join(WORK, "log.txt")
 
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=30"]
