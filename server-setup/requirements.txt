@@ -1,2 +1,5 @@
 mcp==2.3.0
 uvicorn==0.56.0
+requests==2.34.2
+beautifulsoup4==4.15.0
+pypdf==7.3.0

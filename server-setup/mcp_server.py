@@ -137,6 +137,7 @@ def load_documents():
                     "source_url": url,
                     "txt_path": d.get("txt_path", "") or "",
                     "_council_l": council.lower(),
+                    "_council_key": council_key(council),
                     "_meeting_l": (meeting_title + " " + (d.get("committee_name", "") or "")).lower(),
                 })
         by_id = {d["id"]: d for d in docs}
@@ -170,12 +171,20 @@ def read_text(doc):
         return None
 
 
+def meeting_name(doc):
+    """'5 Oct 2026 6.15 pm' plus committee -> 'City Council, 5 Oct 2026 6.15 pm'."""
+    title, committee = doc["meeting_title"], doc["committee"]
+    if committee and committee.lower() not in title.lower():
+        return f"{committee}, {title}"
+    return title
+
+
 def public_fields(doc):
     return {
         "id": doc["id"],
         "title": doc["title"],
         "date": doc["date"] or None,
-        "meeting": doc["meeting_title"],
+        "meeting": meeting_name(doc),
         "committee": doc["committee"] or None,
         "council": doc["council"],
         "source_url": doc["source_url"],
@@ -186,15 +195,25 @@ def public_fields(doc):
 # -------------------------------------------------------------------
 # Search (same matching rules as the search page)
 # -------------------------------------------------------------------
-COUNCIL_ALIASES = {"dcc": "dublin city", "dublin": "dublin city", "fcc": "fingal"}
+def council_key(name):
+    """'Dublin City', 'DCC', 'dublin city council' -> 'dublin city'; 'Fingal CoCo' -> 'fingal'."""
+    s = re.sub(r"[^a-z ]", " ", (name or "").lower())
+    s = re.sub(r"\b(county|co|city and|council|coco|cc|the)\b", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if s in ("dcc", "dublin", "dublin city", "dub") or s.startswith("dublin city"):
+        return "dublin city"
+    if s in ("fcc", "fingal", "fin") or s.startswith("fingal"):
+        return "fingal"
+    return s
 
 
 def council_matches(doc, council):
-    if not council:
+    if not council or not council.strip():
         return True
-    c = council.strip().lower()
-    c = COUNCIL_ALIASES.get(c, c).replace("county council", "").replace("council", "").strip()
-    return c in doc["_council_l"]
+    want = council_key(council)
+    if not want:
+        return True
+    return want == doc["_council_key"] or want in doc["_council_l"]
 
 
 def date_in_range(date_str, date_from, date_to):
@@ -385,7 +404,7 @@ def _list_recent_meetings(council, meeting, limit):
         m = meetings.get(key)
         if m is None:
             m = meetings[key] = {
-                "meeting": doc["meeting_title"],
+                "meeting": meeting_name(doc),
                 "committee": doc["committee"] or None,
                 "council": doc["council"],
                 "date": doc["date"] or None,

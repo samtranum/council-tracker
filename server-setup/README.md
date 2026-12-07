@@ -61,6 +61,16 @@ Try asking: *"Search the council documents for O'Devaney Gardens since 2023 and 
 
 **Other way to set it up:** enter the address `https://councildocumentsearch.ie/mcp`, choose sign-in method **API key** sent as **Authorization: Bearer**, and paste the key from the same box.
 
+## Keeping the documents up to date
+
+The server now fetches new Dublin City documents itself, every night at about 3:20am (`council_crawler.py`). It also fills in the council and committee names on older documents. You no longer need to run `crawler.py` on your PC for Dublin City. In fact please don't, because uploading from the PC would overwrite the server's up-to-date index.
+
+- **Watch a crawl as it runs:** `journalctl -u council-crawl -f` (press Ctrl+C to stop watching)
+- **Start one now:** `systemctl start --no-block council-crawl`
+- **See when it last ran and will next run:** `systemctl list-timers council-crawl`
+
+Fingal is switched off, because its website hasn't been crawlable. To switch it on, edit `/etc/systemd/system/council-crawl.service`: add the line `Environment=CRAWL_FINGAL=1` under `[Service]`, then run `systemctl daemon-reload`.
+
 ## Keep it private
 
 Anyone who has the connector URL can search the documents. Don't share it. If it leaks, run these on the server to make a new one:

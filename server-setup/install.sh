@@ -46,7 +46,7 @@ TOKEN_FILE="$BASE_DIR/mcp_token"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # -----------------------------------------------------------------------------
-say "1/8  Installing packages (Caddy, Python tools, firewall)"
+say "1/9  Installing packages (Caddy, Python tools, firewall)"
 # -----------------------------------------------------------------------------
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -156,7 +156,7 @@ EOF
 }
 
 # -----------------------------------------------------------------------------
-say "2/8  Making the search page (port 5000) start automatically"
+say "2/9  Making the search page (port 5000) start automatically"
 # -----------------------------------------------------------------------------
 ensure_app_service 5000 council-search "Council Document Search (Flask, port 5000)" yes
 
@@ -178,7 +178,7 @@ if [ -n "$ASK_PID" ] || [ -f /etc/systemd/system/council-ask.service ]; then
 fi
 
 # -----------------------------------------------------------------------------
-say "3/8  Creating secrets (kept if they already exist)"
+say "3/9  Creating secrets (kept if they already exist)"
 # -----------------------------------------------------------------------------
 id council-mcp >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin council-mcp
 if [ ! -s "$TOKEN_FILE" ]; then
@@ -194,10 +194,10 @@ TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
 WEB_PASS="$(tr -d '[:space:]' < "$WEB_PASS_FILE")"
 
 # -----------------------------------------------------------------------------
-say "4/8  Installing the MCP server for Claude"
+say "4/9  Installing the MCP server for Claude"
 # -----------------------------------------------------------------------------
 mkdir -p "$MCP_DIR"
-for f in mcp_server.py requirements.txt; do
+for f in mcp_server.py council_crawler.py requirements.txt; do
   if [ -f "$SCRIPT_DIR/$f" ]; then cp "$SCRIPT_DIR/$f" "$MCP_DIR/$f"
   else curl -fsSL "$RAW_BASE/$f" -o "$MCP_DIR/$f" || die "Could not download $f"; fi
 done
@@ -257,7 +257,7 @@ curl -fs "http://127.0.0.1:$MCP_PORT/health" >/dev/null || die "MCP server did n
 echo "MCP server running (127.0.0.1:$MCP_PORT)."
 
 # -----------------------------------------------------------------------------
-say "5/8  Configuring Caddy (HTTPS + password for the search page)"
+say "5/9  Configuring Caddy (HTTPS + password for the search page)"
 # -----------------------------------------------------------------------------
 HASH="$(caddy hash-password --plaintext "$WEB_PASS")"
 [ -f /etc/caddy/Caddyfile ] && ! grep -q 'council-search-setup' /etc/caddy/Caddyfile && \
@@ -315,7 +315,7 @@ systemctl enable caddy >/dev/null
 systemctl restart caddy
 
 # -----------------------------------------------------------------------------
-say "6/8  Firewall: allow SSH, 80, 443; block everything else (incl. 5000)"
+say "6/9  Firewall: allow SSH, 80, 443; block everything else (incl. 5000)"
 # -----------------------------------------------------------------------------
 SSH_PORTS="$( (sshd -T 2>/dev/null || true) | awk '$1=="port"{print $2}' | sort -u)"
 [ -n "$SSH_PORTS" ] || SSH_PORTS=22
@@ -336,7 +336,7 @@ if docker ps --format '{{.Ports}}' 2>/dev/null | grep -qE ':(5000|5001)->'; then
 fi
 
 # -----------------------------------------------------------------------------
-say "7/8  Waiting for the HTTPS certificate (can take up to 2 minutes)"
+say "7/9  Waiting for the HTTPS certificate (can take up to 2 minutes)"
 # -----------------------------------------------------------------------------
 HTTPS_OK=no
 for _ in $(seq 1 40); do
@@ -346,7 +346,7 @@ for _ in $(seq 1 40); do
 done
 
 # -----------------------------------------------------------------------------
-say "8/8  Testing the Claude connector over HTTPS"
+say "8/9  Testing the Claude connector over HTTPS"
 # -----------------------------------------------------------------------------
 MCP_OK=no
 DOCS="?"
@@ -358,6 +358,63 @@ if [ "$HTTPS_OK" = yes ]; then
   [ "$DOCS" != "?" ] && MCP_OK=yes
   noauth="$(curl -s -o /dev/null -w '%{http_code}' "https://$DOMAIN/mcp" -X POST -d '{}' || true)"
   [ "$noauth" = "401" ] || warn "Connector answered $noauth without the secret (expected 401)."
+fi
+
+# -----------------------------------------------------------------------------
+say "9/9  Automatic nightly crawl of council documents"
+# -----------------------------------------------------------------------------
+echo "Existing scheduled crawls on this server (cron / timers):"
+{ crontab -l 2>/dev/null; cat /etc/crontab /etc/cron.d/* 2>/dev/null; } | grep -iE 'crawl|council' | grep -v '^#' || echo "  none found in cron"
+systemctl list-timers --all --no-pager 2>/dev/null | grep -iE 'crawl|council' || echo "  none found in systemd timers"
+
+CRAWL_USER="$(stat -c %U "$BASE_DIR/index.json" 2>/dev/null || echo root)"
+cat > /etc/systemd/system/council-crawl.service <<EOF
+[Unit]
+Description=Council Document Search - fetch new council documents
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=$CRAWL_USER
+WorkingDirectory=$MCP_DIR
+Environment=COUNCIL_BASE_DIR=$BASE_DIR
+Environment=PYTHONUNBUFFERED=1
+ExecStart=$MCP_DIR/venv/bin/python $MCP_DIR/council_crawler.py
+TimeoutStartSec=infinity
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=$BASE_DIR
+PrivateTmp=yes
+EOF
+cat > /etc/systemd/system/council-crawl.timer <<EOF
+[Unit]
+Description=Fetch new council documents every night
+
+[Timer]
+OnCalendar=*-*-* 03:17
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now council-crawl.timer >/dev/null
+
+CRAWL_DCC=no; CRAWL_FINGAL=no
+echo "Checking the council websites can be read from this server..."
+if COUNCIL_BASE_DIR="$BASE_DIR" "$MCP_DIR/venv/bin/python" "$MCP_DIR/council_crawler.py" --check --council dcc; then CRAWL_DCC=yes; fi
+if COUNCIL_BASE_DIR="$BASE_DIR" "$MCP_DIR/venv/bin/python" "$MCP_DIR/council_crawler.py" --check --council fingal; then CRAWL_FINGAL=yes; fi
+if [ "$CRAWL_DCC" = yes ]; then
+  if systemctl is-active --quiet council-crawl.service; then
+    echo "A crawl is already running."
+  else
+    systemctl start --no-block council-crawl.service
+    echo "Catch-up crawl started in the background (first run can take an hour or two)."
+  fi
 fi
 
 cat > "$ACCESS_FILE" <<EOF
@@ -393,6 +450,17 @@ else
   warn "No HTTPS certificate yet. Most likely the Hetzner Cloud Firewall is blocking ports 80/443 -"
   warn "open them in the Hetzner console (see instructions), then wait a minute and run:  bash install.sh"
   warn "Caddy's log:  journalctl -u caddy -n 30"
+fi
+if [ "$CRAWL_DCC" = yes ]; then
+  echo "  Dublin City crawl: started, then every night at about 03:20."
+  echo "  Watch progress:  journalctl -u council-crawl -f     (press Ctrl+C to stop watching)"
+else
+  warn "This server could not read the Dublin City meetings website, so no crawl was started."
+fi
+if [ "$CRAWL_FINGAL" = yes ]; then
+  echo "  Fingal's website CAN be read from this server - nightly Fingal crawls can be switched on."
+else
+  echo "  Fingal's website could not be read from this server (Fingal stays as it is)."
 fi
 echo "================================================================"
 cat "$ACCESS_FILE"
