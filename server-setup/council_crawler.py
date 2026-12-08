@@ -324,6 +324,9 @@ def crawl_council(slug, council, full_history, check_only=False):
     if missing and not full_history and not backfilled:
         log(f"{missing} documents have no committee name - reading full meeting history to fill them in")
         full_history = True
+    if not full_history and not data.get("history_complete", False):
+        log("Older meetings not all collected yet - reading full meeting history")
+        full_history = True
 
     meetings = {}
     for i, c in enumerate(committees, 1):
@@ -365,10 +368,16 @@ def crawl_council(slug, council, full_history, check_only=False):
 
     known_urls = {d.get("url") for d in docs}
     taken = {f"{d.get('meeting_id')}/" + (d.get("txt_path") or "").replace("\\", "/").split("/")[-1] for d in docs}
+    # The batch limit counts only never-collected meetings; re-checks of recent
+    # meetings (for late papers) always happen and don't use up the batch.
     max_meetings = int(council.get("max_meetings") or os.environ.get("CRAWL_MAX_MEETINGS") or 0)
-    if max_meetings and len(todo) > max_meetings:
-        log(f"Checking the newest {max_meetings} this run; the rest follow in later runs")
-        todo = todo[:max_meetings]
+    uncollected = [m for m in todo if m["id"] not in crawled]
+    backlog_after_run = []
+    if max_meetings and len(uncollected) > max_meetings:
+        log(f"Collecting the newest {max_meetings} of {len(uncollected)} uncollected meetings this run")
+        backlog_after_run = uncollected[max_meetings:]
+        skip = {m["id"] for m in backlog_after_run}
+        todo = [m for m in todo if m["id"] not in skip]
     new_docs = failures = refused = 0
     stop = False
     for m in todo:
@@ -413,6 +422,14 @@ def crawl_council(slug, council, full_history, check_only=False):
         data["crawled_meetings"] = sorted(crawled, key=lambda x: int(x) if x.isdigit() else 0)
         save_index(index_path, data)
 
+    if full_history and not stop and failures == 0 and not backlog_after_run \
+            and all(m["id"] in crawled for m in todo):
+        if not data.get("history_complete"):
+            log("All older meetings collected - later runs only check recent meetings")
+        data["history_complete"] = True
+        save_index(index_path, data)
+    elif backlog_after_run:
+        log(f"{len(backlog_after_run)} older meetings still to collect in later runs")
     log(f"Done: {new_docs} new documents; index now has {len(docs)}")
     council["new_documents"] = new_docs
     return True
