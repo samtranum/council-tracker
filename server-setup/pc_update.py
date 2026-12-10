@@ -45,8 +45,13 @@ if SSH_KEY and os.path.exists(SSH_KEY):
     SSH_OPTS = ["-i", SSH_KEY] + SSH_OPTS
 
 
+# On Windows, stop ssh/scp from opening a console window each time they run.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def run(cmd, what):
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                       creationflags=NO_WINDOW)
     if r.returncode != 0:
         raise SystemExit(f"FAILED: {what}\n{(r.stderr or r.stdout).strip()}")
     return r.stdout
