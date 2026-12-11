@@ -366,7 +366,10 @@ def crawl_council(slug, council, full_history, check_only=False):
     todo.sort(key=lambda m: meeting_date(m["title"]) or date.min, reverse=True)
     log(f"{len(todo)} meetings to check")
 
-    known_urls = {d.get("url") for d in docs}
+    # PDFs with no readable text (scans, empty files) are remembered, so they are
+    # not downloaded again on every re-check; they're also the list for OCR later.
+    no_text = data.setdefault("no_text_documents", [])
+    known_urls = {d.get("url") for d in docs} | {d.get("url") for d in no_text}
     taken = {f"{d.get('meeting_id')}/" + (d.get("txt_path") or "").replace("\\", "/").split("/")[-1] for d in docs}
     # The batch limit counts only never-collected meetings; re-checks of recent
     # meetings (for late papers) always happen and don't use up the batch.
@@ -411,6 +414,10 @@ def crawl_council(slug, council, full_history, check_only=False):
                 continue
             refused = 0
             known_urls.add(p["url"])
+            if not rec:
+                no_text.append({"url": p["url"], "title": p["title"], "meeting_id": m["id"],
+                                "meeting_title": m["title"], "committee_name": m["committee_name"],
+                                "council": council["name"]})
             if rec:
                 docs.append(rec)
                 new_docs += 1
